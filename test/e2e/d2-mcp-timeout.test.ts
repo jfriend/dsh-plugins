@@ -3,7 +3,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-// @ts-expect-error -- plain ESM harness without type declarations
 import { runScenario } from "./acp-harness.mjs";
 
 const wrapperDir = fileURLToPath(
