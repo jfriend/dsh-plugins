@@ -59,3 +59,22 @@ pnpm test
 ## License
 
 [MIT](./LICENSE)
+
+## End-to-end harness
+
+`test/e2e/` drives a real `dsh --profile acp` process over ACP stdio against a fake
+OpenRouter-compatible SSE server and a fake streamable HTTP MCP server named
+`sortie-tools` that exposes `ask_operator` with a configurable answer delay. It uses
+only `127.0.0.1` and a fake key.
+
+- `pnpm test` runs the fast scenario: the model is offered
+  `mcp__sortie-tools__ask_operator`, `ask_user_question` is absent, and a quick answer
+  is returned.
+- `D2_SPIKE_LONG=1 pnpm test` also runs the scenarios that go past the 60 s default:
+  without a plugin the call fails at about 60 s with `REQUEST_TIMEOUT`; with the spike
+  fixture `test/e2e/fixtures/d2-spike-ask-wrapper` (installed through
+  `dsh plugin --profile acp add`) an answer after 68 s succeeds. The fixture wraps
+  `Client.prototype.callTool` from `@modelcontextprotocol/client`, declared as a peer
+  dependency, and changes the timeout for `ask_operator` only.
+
+Set `DSH_BIN` if `dsh` is not on `PATH`.
