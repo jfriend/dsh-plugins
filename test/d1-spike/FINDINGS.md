@@ -70,4 +70,4 @@ Target: `@deepseek-ai/dsh@0.3.0-rc.4` (pi-ai `@earendil-works/pi-ai` 1.10.0), `a
 - The probe awaits reading the clone before returning the `Response`, so the capture is always complete before any `llm/stream` chunk arrives. That delays delivery of the response to pi-ai until the stream ends. The bundle should read the clone in the background as specified, and the `llm/stream` wrapper should tolerate a capture that is still being parsed when `finish` arrives (for example by awaiting the pending capture with a short bound).
 - Capture must match on the response, not the host alone, when tests point `baseURL` at `127.0.0.1`: the host allowlist needs the configured test hosts or the route check.
 - The request carried `accept: application/json` even though the response was SSE; detect streaming by the response `content-type`.
-- Session logs were written as `session.v4.jsonl.zstd`; Node's `zlib.zstdDecompressSync` decodes them (Node >= 22.15 / 23.8).
+- Session logs were written as `session.v4.jsonl.zstd`. dsh appends each batch as its own zstd frame, so a decoder has to walk every frame; `zlib.zstdDecompressSync` returns only the first one (Node >= 22.15 / 23.8).
