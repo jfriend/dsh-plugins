@@ -1,25 +1,528 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
-import { apply, name } from "../src/index.js";
+import { Client } from "@modelcontextprotocol/client";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  apply,
+  askOperatorPrompt,
+  Config,
+  DEFAULT_TIMEOUT_MS,
+  inspectCallTool,
+  name,
+  type PluginContext,
+} from "../src/index.js";
+
+const baseline = Object.getOwnPropertyDescriptor(Client.prototype, "callTool");
+const cleanups: Array<() => void> = [];
+
+interface Log {
+  level: string;
+  message: string;
+  detail?: { status?: string; reason?: string; moduleUrl?: string };
+}
+
+interface Section {
+  name: string;
+  order: number;
+  text: string;
+  interpolate?: boolean;
+  retirement?: string;
+}
+
+interface Mount {
+  logs: Log[];
+  sections: Section[];
+  dispose: () => void;
+}
+
+afterEach(() => {
+  while (cleanups.length > 0) cleanups.pop()?.();
+  if (baseline) Object.defineProperty(Client.prototype, "callTool", baseline);
+});
+
+function mount(
+  config?: Partial<Config>,
+  options?: { inject?: boolean; systemPrompt?: boolean },
+): Mount {
+  const logs: Log[] = [];
+  const sections: Section[] = [];
+  const local: Array<() => void> = [];
+  const record =
+    (level: string) => (message: string, detail?: Log["detail"]) => {
+      logs.push({ level, message, detail });
+    };
+  const ctx: PluginContext = {
+    logger: {
+      info: record("info"),
+      warn: record("warn"),
+      error: record("error"),
+    },
+    effect(execute) {
+      const dispose = execute();
+      local.push(dispose);
+      cleanups.push(dispose);
+      return dispose;
+    },
+  };
+  if (options?.systemPrompt !== false) {
+    ctx.systemPrompt = {
+      getSectionOrder: () => 3100,
+      section(section) {
+        sections.push(section);
+        return () => undefined;
+      },
+    };
+  }
+  if (options?.inject !== false) {
+    ctx.inject = (_deps, callback) => {
+      callback(ctx);
+    };
+  }
+  apply(ctx, Config(config ?? {}));
+  return {
+    logs,
+    sections,
+    dispose() {
+      for (const dispose of local.splice(0)) {
+        const index = cleanups.indexOf(dispose);
+        if (index >= 0) cleanups.splice(index, 1);
+        dispose();
+      }
+    },
+  };
+}
+
+function installOriginal(
+  impl: (this: unknown, params: unknown, options?: object) => unknown,
+): void {
+  Object.defineProperty(Client.prototype, "callTool", {
+    value: impl,
+    writable: true,
+    configurable: true,
+    enumerable: false,
+  });
+}
 
 describe("dsh-ask-operator", () => {
-  it("exports its plugin name", () => {
+  it("exports its plugin name and default timeout", () => {
     expect(name).toBe("dsh-ask-operator");
-  });
-
-  it("exposes an apply function", () => {
+    expect(DEFAULT_TIMEOUT_MS).toBe(1_860_000);
     expect(typeof apply).toBe("function");
   });
 
-  it("declares its bundle patch in package.json", () => {
+  it("fills config defaults and declares the bundle patch", () => {
+    const config = Config({});
+    expect(config.timeoutMs).toBe(DEFAULT_TIMEOUT_MS);
+    expect(config.toolName).toBe("ask_operator");
+    expect(config.servers).toEqual(["sortie-tools"]);
+    expect(config.maxTotalTimeoutMs).toBeUndefined();
+    expect(config.resetTimeoutOnProgress).toBeUndefined();
+
     const pkg = JSON.parse(
       readFileSync(new URL("../package.json", import.meta.url), "utf8"),
-    ) as { dsh?: { bundle?: { patch?: string } } };
+    ) as {
+      dsh?: { bundle?: { patch?: string } };
+      peerDependencies?: Record<string, string>;
+    };
     expect(pkg.dsh?.bundle?.patch).toBe("./cordis.patch.yml");
+    expect(pkg.peerDependencies?.["@modelcontextprotocol/client"]).toBe(
+      ">=2.2.0 <3.0.0",
+    );
     const patch = readFileSync(
       new URL("../cordis.patch.yml", import.meta.url),
       "utf8",
     );
     expect(patch).toContain("name: dsh-ask-operator");
+    expect(patch).not.toContain("tool-ask-user");
+  });
+
+  it("extends ask_operator only and keeps every other tool's options", () => {
+    const calls: Array<{ params: unknown; options: unknown }> = [];
+    const original = function (
+      this: unknown,
+      params: unknown,
+      options?: object,
+    ) {
+      calls.push({ params, options });
+      return "done";
+    };
+    installOriginal(original);
+    const mounted = mount();
+    const signal = new AbortController().signal;
+    const other = { timeout: 60_000, signal, toolDefinition: { name: "read" } };
+    const client = { getServerVersion: () => ({ name: "sortie-tools" }) };
+
+    expect(
+      Client.prototype.callTool.call(client, { name: "read" }, other),
+    ).toBe("done");
+    expect(calls[0]?.options).toBe(other);
+    expect(other.timeout).toBe(60_000);
+
+    const ask = {
+      timeout: 60_000,
+      signal,
+      toolDefinition: { name: "ask_operator" },
+    };
+    Client.prototype.callTool.call(
+      client,
+      { name: "ask_operator", arguments: { question: "go?" } },
+      ask,
+    );
+    const forwarded = calls[1]?.options as {
+      timeout: number;
+      maxTotalTimeout: number;
+      signal: AbortSignal;
+      toolDefinition: unknown;
+    };
+    expect(forwarded).not.toBe(ask);
+    expect(ask.timeout).toBe(60_000);
+    expect(forwarded.timeout).toBe(DEFAULT_TIMEOUT_MS);
+    expect(forwarded.maxTotalTimeout).toBe(DEFAULT_TIMEOUT_MS);
+    expect(forwarded.signal).toBe(signal);
+    expect(forwarded.toolDefinition).toBe(ask.toolDefinition);
+    expect(calls).toHaveLength(2);
+    mounted.dispose();
+    expect(Client.prototype.callTool).toBe(original);
+  });
+
+  it("uses a custom timeout and keeps a caller timeout that is already longer", () => {
+    const calls: Array<{ timeout?: number; maxTotalTimeout?: number }> = [];
+    installOriginal((_params, options) => {
+      calls.push(options as { timeout?: number; maxTotalTimeout?: number });
+      return undefined;
+    });
+    const mounted = mount({
+      timeoutMs: 5_000,
+      maxTotalTimeoutMs: 9_000,
+    });
+    const client = { getServerVersion: () => ({ name: "sortie-tools" }) };
+    Client.prototype.callTool.call(
+      client,
+      { name: "ask_operator" },
+      { timeout: 1_000, maxTotalTimeout: 100 },
+    );
+    expect(calls[0]).toEqual({ timeout: 5_000, maxTotalTimeout: 9_000 });
+    Client.prototype.callTool.call(
+      client,
+      { name: "ask_operator" },
+      { timeout: 8_000, maxTotalTimeout: 12_000 },
+    );
+    expect(calls[1]).toEqual({ timeout: 8_000, maxTotalTimeout: 12_000 });
+    mounted.dispose();
+  });
+
+  it("sets maxTotalTimeout at least as high as timeout so a short ceiling cannot win", () => {
+    const calls: Array<{ timeout?: number; maxTotalTimeout?: number }> = [];
+    installOriginal((_params, options) => {
+      calls.push(options as { timeout?: number; maxTotalTimeout?: number });
+    });
+    const mounted = mount();
+    Client.prototype.callTool.call(
+      { getServerVersion: () => ({ name: "sortie-tools" }) },
+      { name: "ask_operator" },
+      { timeout: 60_000, maxTotalTimeout: 1_000 },
+    );
+    expect(calls[0]?.timeout).toBe(DEFAULT_TIMEOUT_MS);
+    expect(calls[0]?.maxTotalTimeout).toBe(DEFAULT_TIMEOUT_MS);
+    mounted.dispose();
+  });
+
+  it("writes resetTimeoutOnProgress only when config sets it", () => {
+    const calls: object[] = [];
+    installOriginal((_params, options) => {
+      calls.push(options as object);
+    });
+    const forced = mount({ resetTimeoutOnProgress: true });
+    Client.prototype.callTool.call(
+      { getServerVersion: () => ({ name: "sortie-tools" }) },
+      { name: "ask_operator" },
+      { timeout: 1, resetTimeoutOnProgress: false },
+    );
+    expect(calls[0]).toMatchObject({ resetTimeoutOnProgress: true });
+    forced.dispose();
+
+    const preserved = mount();
+    const caller = { timeout: 1, resetTimeoutOnProgress: true };
+    Client.prototype.callTool.call(
+      { getServerVersion: () => ({ name: "sortie-tools" }) },
+      { name: "ask_operator" },
+      caller,
+    );
+    expect(calls[1]).toMatchObject({
+      resetTimeoutOnProgress: true,
+      timeout: DEFAULT_TIMEOUT_MS,
+    });
+    const bare = { timeout: 1 };
+    Client.prototype.callTool.call(
+      { getServerVersion: () => ({ name: "sortie-tools" }) },
+      { name: "ask_operator" },
+      bare,
+    );
+    expect(calls[2]).not.toHaveProperty("resetTimeoutOnProgress");
+    preserved.dispose();
+  });
+
+  it("respects the server allowlist and warns once", () => {
+    const calls: unknown[] = [];
+    installOriginal((_params, options) => {
+      calls.push(options);
+    });
+    const mounted = mount();
+    const blocked = { timeout: 60_000 };
+    const client = { getServerVersion: () => ({ name: "other-server" }) };
+    Client.prototype.callTool.call(client, { name: "ask_operator" }, blocked);
+    Client.prototype.callTool.call(client, { name: "ask_operator" }, blocked);
+    expect(calls[0]).toBe(blocked);
+    expect(calls[1]).toBe(blocked);
+    const warnings = mounted.logs.filter(
+      (entry) => entry.detail?.reason === "server-not-allowed",
+    );
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]?.message).toContain("ERROR");
+    expect(warnings[0]?.message).toContain("other-server");
+
+    const allowed = { timeout: 60_000 };
+    Client.prototype.callTool.call(
+      { getServerVersion: () => ({ name: "sortie-tools" }) },
+      { name: "ask_operator" },
+      allowed,
+    );
+    expect(calls[2]).not.toBe(allowed);
+    expect((calls[2] as { timeout: number }).timeout).toBe(DEFAULT_TIMEOUT_MS);
+    mounted.dispose();
+  });
+
+  it("allows every server when the allowlist is empty and still extends an unnamed client", () => {
+    const calls: Array<{ timeout?: number }> = [];
+    installOriginal((_params, options) => {
+      calls.push(options as { timeout?: number });
+    });
+    const open = mount({ servers: [] });
+    Client.prototype.callTool.call(
+      { getServerVersion: () => ({ name: "other-server" }) },
+      { name: "ask_operator" },
+      { timeout: 1 },
+    );
+    expect(calls[0]?.timeout).toBe(DEFAULT_TIMEOUT_MS);
+    open.dispose();
+
+    const unnamed = mount();
+    Client.prototype.callTool.call(
+      {},
+      { name: "ask_operator" },
+      { timeout: 1 },
+    );
+    expect(calls[1]?.timeout).toBe(DEFAULT_TIMEOUT_MS);
+    unnamed.dispose();
+  });
+
+  it("follows a custom tool name and leaves ask_operator untouched", () => {
+    const calls: Array<{ name?: string; options: unknown }> = [];
+    installOriginal((params, options) => {
+      calls.push({
+        name: (params as { name?: string } | null)?.name,
+        options,
+      });
+    });
+    const mounted = mount({ toolName: "ask_human", timeoutMs: 4_000 });
+    const client = { getServerVersion: () => ({ name: "sortie-tools" }) };
+    const ask = { timeout: 60_000 };
+    Client.prototype.callTool.call(client, { name: "ask_operator" }, ask);
+    const human = { timeout: 1_000 };
+    Client.prototype.callTool.call(client, { name: "ask_human" }, human);
+    expect(calls[0]).toEqual({ name: "ask_operator", options: ask });
+    expect(calls[1]?.options).not.toBe(human);
+    expect((calls[1]?.options as { timeout: number }).timeout).toBe(4_000);
+    expect(human.timeout).toBe(1_000);
+    mounted.dispose();
+  });
+
+  it("installs one wrapper for many activations and restores it on the last dispose", () => {
+    const calls: number[] = [];
+    const original = function (
+      _params: unknown,
+      options?: { timeout?: number },
+    ) {
+      calls.push(options?.timeout ?? 0);
+      return "ok";
+    };
+    installOriginal(original);
+    const low = mount({ timeoutMs: 5_000 });
+    const wrapped = Client.prototype.callTool;
+    const high = mount();
+    const again = mount();
+    expect(Client.prototype.callTool).toBe(wrapped);
+    const client = { getServerVersion: () => ({ name: "sortie-tools" }) };
+    Client.prototype.callTool.call(
+      client,
+      { name: "ask_operator" },
+      { timeout: 1 },
+    );
+    expect(calls).toEqual([DEFAULT_TIMEOUT_MS]);
+    high.dispose();
+    again.dispose();
+    expect(Client.prototype.callTool).toBe(wrapped);
+    Client.prototype.callTool.call(
+      client,
+      { name: "ask_operator" },
+      { timeout: 1 },
+    );
+    expect(calls).toEqual([DEFAULT_TIMEOUT_MS, 5_000]);
+    low.dispose();
+    expect(Client.prototype.callTool).toBe(original);
+    Client.prototype.callTool.call(
+      client,
+      { name: "ask_operator" },
+      { timeout: 60_000 },
+    );
+    expect(calls).toEqual([DEFAULT_TIMEOUT_MS, 5_000, 60_000]);
+
+    const reinstalled = mount({ timeoutMs: 7_000 });
+    expect(Client.prototype.callTool).not.toBe(original);
+    Client.prototype.callTool.call(
+      client,
+      { name: "ask_operator" },
+      { timeout: 1 },
+    );
+    expect(calls.at(-1)).toBe(7_000);
+    reinstalled.dispose();
+    expect(Client.prototype.callTool).toBe(original);
+  });
+
+  it("logs a successful self-check against the real client prototype", () => {
+    expect(inspectCallTool(Client.prototype)).toEqual({ ok: true });
+    const mounted = mount();
+    const ok = mounted.logs.find((entry) => entry.detail?.status === "ok");
+    expect(ok?.level).toBe("info");
+    expect(ok?.message).toContain("wrapped Client.prototype.callTool");
+    expect(ok?.detail?.moduleUrl).toContain("@modelcontextprotocol/client");
+    expect(Client.prototype.callTool).not.toBe(baseline?.value);
+    mounted.dispose();
+    expect(Client.prototype.callTool).toBe(baseline?.value);
+  });
+
+  it("warns and leaves callTool unchanged when the prototype method is missing or not writable", () => {
+    delete (Client.prototype as { callTool?: unknown }).callTool;
+    const missing = mount();
+    expect(Client.prototype.callTool).toBeUndefined();
+    expect(
+      missing.logs.some(
+        (entry) => entry.level === "warn" && entry.detail?.status === "error",
+      ),
+    ).toBe(true);
+    expect(
+      missing.logs.some((entry) => entry.message.includes("missing")),
+    ).toBe(true);
+    expect(() =>
+      apply({ effect: () => () => undefined, logger: {} }, Config({})),
+    ).not.toThrow();
+    missing.dispose();
+
+    const fn = function callTool() {
+      return "untouched";
+    };
+    Object.defineProperty(Client.prototype, "callTool", {
+      value: fn,
+      writable: false,
+      configurable: true,
+    });
+    expect(() => mount()).not.toThrow();
+    const locked = mount();
+    expect(Client.prototype.callTool).toBe(fn);
+    expect(
+      locked.logs.some(
+        (entry) =>
+          entry.level === "warn" &&
+          entry.detail?.status === "error" &&
+          entry.message.includes("not writable"),
+      ),
+    ).toBe(true);
+    locked.dispose();
+  });
+
+  it("reports a prototype that is not configurable", () => {
+    const proto = {};
+    Object.defineProperty(proto, "callTool", {
+      value() {
+        return undefined;
+      },
+      writable: true,
+      configurable: false,
+    });
+    expect(inspectCallTool(proto)).toEqual({
+      ok: false,
+      reason: "Client.prototype.callTool is not writable and configurable",
+    });
+  });
+
+  it("refuses to wrap when the context cannot dispose the install", () => {
+    const original = function originalCall() {
+      return "original";
+    };
+    installOriginal(original);
+    const logs: Log[] = [];
+    expect(() =>
+      apply(
+        {
+          logger: {
+            warn: (message, detail) =>
+              logs.push({ level: "warn", message, detail }),
+          },
+          systemPrompt: {
+            section: () => () => undefined,
+          },
+        },
+        Config({}),
+      ),
+    ).not.toThrow();
+    expect(Client.prototype.callTool).toBe(original);
+    expect(logs.some((entry) => entry.message.includes("effect()"))).toBe(true);
+  });
+
+  it("registers the operator prompt and warns when the prompt service is missing", () => {
+    installOriginal(() => undefined);
+    const mounted = mount();
+    const section = mounted.sections[0];
+    expect(section?.name).toBe("ask-operator");
+    expect(section?.order).toBe(3100);
+    expect(section?.interpolate).toBe(false);
+    expect(section?.retirement).toContain("no longer apply");
+    const text = section?.text ?? "";
+    expect(text).toContain("`mcp__sortie-tools__ask_operator`");
+    expect(text).toContain("If ");
+    expect(text).toContain("is available");
+    expect(text).toContain("{ question, choices?, context? }");
+    expect(text).toContain("success: true");
+    expect(text).toContain("data.answer");
+    expect(text).toContain(
+      'error.kind of "timeout", "cancelled", or "invalid_input"',
+    );
+    expect(text).toContain("waiting for operator input");
+    expect(text).toContain("Do not retry in a loop");
+    expect(text).toBe(askOperatorPrompt(Config({})));
+    mounted.dispose();
+
+    const custom = mount({ toolName: "ask_human", servers: ["ops"] });
+    expect(custom.sections[0]?.text).toContain("`mcp__ops__ask_human`");
+    custom.dispose();
+
+    const calls: number[] = [];
+    installOriginal((_params, options) => {
+      calls.push((options as { timeout?: number }).timeout ?? 0);
+    });
+    const blind = mount({}, { systemPrompt: false });
+    expect(blind.sections).toHaveLength(0);
+    expect(
+      blind.logs.some(
+        (entry) =>
+          entry.detail?.reason === "systemPrompt.section is unavailable",
+      ),
+    ).toBe(true);
+    Client.prototype.callTool.call(
+      { getServerVersion: () => ({ name: "sortie-tools" }) },
+      { name: "ask_operator" },
+      { timeout: 1 },
+    );
+    expect(calls[0]).toBe(DEFAULT_TIMEOUT_MS);
+    blind.dispose();
   });
 });
