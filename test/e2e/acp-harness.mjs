@@ -51,7 +51,14 @@ export function createDshHome(llmBaseURL, pluginDirs = []) {
 }
 
 /** Run one ACP prompt in a fresh dsh process and collect the outcome. */
-export function runAcpPrompt({ env, work, mcpUrl, timeoutMs = 180000 }) {
+export function runAcpPrompt({
+  env,
+  work,
+  mcpUrl,
+  timeoutMs = 180000,
+  cancelWhen,
+  settleMs = 0,
+}) {
   return new Promise((resolve, reject) => {
     const child = spawn(DSH_BIN, ["--profile", "acp"], {
       cwd: work,
@@ -125,17 +132,29 @@ export function runAcpPrompt({ env, work, mcpUrl, timeoutMs = 180000 }) {
         const startedAt = Date.now();
         let promptResult;
         let promptError;
+        const promptPromise = request("session/prompt", {
+          sessionId: session.sessionId,
+          prompt: [
+            { type: "text", text: "Ask the operator whether to proceed." },
+          ],
+        });
+        if (cancelWhen) {
+          await cancelWhen;
+          child.stdin.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/cancel",
+              params: { sessionId: session.sessionId },
+            }) + "\n",
+          );
+        }
         try {
-          promptResult = await request("session/prompt", {
-            sessionId: session.sessionId,
-            prompt: [
-              { type: "text", text: "Ask the operator whether to proceed." },
-            ],
-          });
+          promptResult = await promptPromise;
         } catch (error) {
           promptError = String(error);
         }
         const promptElapsedMs = Date.now() - startedAt;
+        if (settleMs > 0) await new Promise((r) => setTimeout(r, settleMs));
         child.kill();
         clearTimeout(killer);
         const toolUpdates = updates.filter(
@@ -161,17 +180,40 @@ export function runAcpPrompt({ env, work, mcpUrl, timeoutMs = 180000 }) {
 
 /**
  * Run one scenario end to end.
- * @param {{ delayMs?: number, pluginDirs?: string[], extraEnv?: Record<string,string> }} [options]
+ * @param {{
+ *   delayMs?: number,
+ *   pluginDirs?: string[],
+ *   extraEnv?: Record<string,string>,
+ *   mode?: "answer" | "timeout-envelope",
+ *   answer?: string,
+ *   answeredBy?: string,
+ *   cancelOnCall?: boolean,
+ *   timeoutMs?: number,
+ *   settleMs?: number,
+ * }} [options]
  */
 export async function runScenario(options = {}) {
   const llm = await startFakeLlmServer();
-  const mcp = await startFakeMcpServer({ delayMs: options.delayMs ?? 0 });
+  let markCallStarted = () => {};
+  const callStarted = new Promise((resolve) => {
+    markCallStarted = resolve;
+  });
+  const mcp = await startFakeMcpServer({
+    delayMs: options.delayMs ?? 0,
+    mode: options.mode,
+    answer: options.answer,
+    answeredBy: options.answeredBy,
+    onCallStart: () => markCallStarted(),
+  });
   try {
     const { work, env } = createDshHome(llm.baseURL, options.pluginDirs ?? []);
     const result = await runAcpPrompt({
       env: { ...env, ...(options.extraEnv ?? {}) },
       work,
       mcpUrl: mcp.url,
+      timeoutMs: options.timeoutMs,
+      settleMs: options.settleMs,
+      cancelWhen: options.cancelOnCall ? callStarted : undefined,
     });
     const toolNames = [...new Set(llm.requests.flatMap((r) => r.tools))].sort();
     const toolResults = llm.requests.flatMap((r) => r.toolResults);
