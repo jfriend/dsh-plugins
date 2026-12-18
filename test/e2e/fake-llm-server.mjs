@@ -5,8 +5,18 @@
 import http from "node:http";
 
 export async function startFakeLlmServer() {
-  /** @type {Array<{ tools: string[], toolResults: unknown[], model?: string }>} */
+  /** @type {Array<{ tools: string[], toolResults: unknown[], model?: string, systemText: string }>} */
   const requests = [];
+
+  function textOf(content) {
+    if (typeof content === "string") return content;
+    if (Array.isArray(content)) {
+      return content
+        .map((part) => (typeof part?.text === "string" ? part.text : ""))
+        .join("\n");
+    }
+    return "";
+  }
 
   const server = http.createServer(async (req, res) => {
     let body = "";
@@ -19,10 +29,15 @@ export async function startFakeLlmServer() {
     }
     const j = JSON.parse(body || "{}");
     const tools = (j.tools ?? []).map((t) => t.function?.name ?? t.name);
-    const toolResults = (j.messages ?? [])
+    const messages = j.messages ?? [];
+    const toolResults = messages
       .filter((m) => m.role === "tool")
       .map((m) => m.content);
-    requests.push({ tools, toolResults, model: j.model });
+    const systemText = messages
+      .filter((m) => m.role === "system" || m.role === "developer")
+      .map((m) => textOf(m.content))
+      .join("\n");
+    requests.push({ tools, toolResults, model: j.model, systemText });
 
     const askTool = tools.find(
       (n) => typeof n === "string" && n.endsWith("ask_operator"),

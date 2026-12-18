@@ -19,11 +19,20 @@ export const ASK_OPERATOR_TOOL = {
 
 /**
  * Start the fake server on 127.0.0.1 with a random port.
- * @param {{ delayMs?: number, answer?: string }} [options]
+ * @param {{
+ *   delayMs?: number,
+ *   answer?: string,
+ *   answeredBy?: string,
+ *   mode?: "answer" | "timeout-envelope",
+ *   onCallStart?: () => void,
+ * }} [options]
+ * `timeout-envelope` returns Sortie's timeout body with `isError: false`.
  */
 export async function startFakeMcpServer(options = {}) {
   const delayMs = options.delayMs ?? 0;
   const answer = options.answer ?? "yes";
+  const answeredBy = options.answeredBy ?? "fake-operator";
+  const mode = options.mode ?? "answer";
   /** @type {Array<Record<string, unknown>>} */
   const events = [];
   const record = (event) => events.push({ at: Date.now(), ...event });
@@ -80,26 +89,40 @@ export async function startFakeMcpServer(options = {}) {
         arguments: msg.params?.arguments,
       });
       let answered = false;
-      res.on("close", () => {
-        if (!answered)
-          record({ kind: "call-abandoned", elapsedMs: Date.now() - startedAt });
-      });
+      options.onCallStart?.();
       const timer = setTimeout(() => {
+        if (answered) return;
         answered = true;
         record({ kind: "call-answered", elapsedMs: Date.now() - startedAt });
-        reply({
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify({
+        const text =
+          mode === "timeout-envelope"
+            ? JSON.stringify({
+                success: false,
+                error: {
+                  kind: "timeout",
+                  message: "operator did not answer in time",
+                },
+              })
+            : JSON.stringify({
                 success: true,
-                data: { answer, answered_by: "fake-operator" },
-              }),
-            },
-          ],
+                data: { answer, answered_by: answeredBy },
+              });
+        reply({
+          content: [{ type: "text", text }],
           isError: false,
         });
       }, delayMs);
+      const stopWaiting = () => {
+        clearTimeout(timer);
+      };
+      const abandon = (how) => {
+        stopWaiting();
+        if (answered) return;
+        answered = true;
+        record({ kind: how, elapsedMs: Date.now() - startedAt });
+      };
+      req.on("aborted", () => abandon("call-aborted"));
+      res.on("close", () => abandon("call-abandoned"));
       timer.unref?.();
       return;
     }
