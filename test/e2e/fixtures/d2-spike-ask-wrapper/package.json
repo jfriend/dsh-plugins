@@ -1,0 +1,17 @@
+{
+  "name": "d2-spike-ask-wrapper",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Spike fixture: plugin-only wrapper that extends the MCP timeout for ask_operator",
+  "license": "MIT",
+  "type": "module",
+  "main": "./index.js",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "peerDependencies": {
+    "@modelcontextprotocol/client": "2.2.0"
+  }
+}
