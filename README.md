@@ -2,7 +2,7 @@
 
 Plugin bundles for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`) running the `acp` profile.
 
-**Status:** early scaffold. Both bundles are placeholders; the implementations are tracked in this repository's issues.
+**Status:** `dsh-openrouter-cost` is still a placeholder. `dsh-ask-operator` extends the MCP timeout for `ask_operator`.
 
 ## Bundles
 
@@ -19,9 +19,12 @@ Records OpenRouter's exact `usage.cost` in dsh session logs (`session.v4.jsonl.z
 
 Lets dsh ACP sessions use an orchestrator's `ask_operator` MCP question tool and wait for the answer.
 
-- dsh's MCP client times out tool calls after 60 seconds by default. This bundle extends the timeout for `ask_operator` calls only, so answers that take longer (the orchestrator may wait up to 30 minutes) can arrive.
-- Runs a startup self-check and logs a warning if the timeout cannot be extended.
-- Adds a prompt section telling the model to call `mcp__sortie-tools__ask_operator`.
+- Wraps `Client.prototype.callTool` from `@modelcontextprotocol/client` (a peer dependency resolved to the copy installed with dsh). The default wait is 1,860,000 ms, just above a 30 minute operator question. `timeout` and `maxTotalTimeout` are both raised, and a caller-supplied longer timeout is kept.
+- The longer wait applies only to the configured tool name (default `ask_operator`). Every other MCP tool keeps the options dsh passed. `servers` (default `["sortie-tools"]`) matches the connected server's reported `serverInfo.name`; an empty list allows every server. When the client reports no server name, the tool name is the only filter.
+- The wrapper is installed once and reference-counted. Cordis `dispose` removes that activation and restores the original method when the last one is gone.
+- At startup the plugin checks that `callTool` is present, writable, and configurable, then checks that the wrapper is actually installed. A failure is logged and the prototype is left unchanged.
+- Adds a prompt section for `mcp__sortie-tools__ask_operator`: call it with `{ question, choices?, context? }` when a human decision is needed, and stop cleanly on `error.kind: "timeout"` instead of retrying.
+- Does not mount `tool-ask-user`.
 
 ## Compatibility
 
