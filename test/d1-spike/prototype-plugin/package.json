@@ -1,0 +1,14 @@
+{
+  "name": "d1-spike-prototype",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Spike-only probe bundle for the D1 fetch/responseId/x-session-id checks",
+  "license": "MIT",
+  "type": "module",
+  "main": "./index.js",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
