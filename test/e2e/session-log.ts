@@ -18,6 +18,8 @@ export interface SessionLog {
   path: string;
   sessionId: string;
   rows: SessionLogRow[];
+  /** Zstd frames decoded from this file (`1` for plain jsonl). */
+  frames: number;
 }
 
 function walk(dir: string, out: string[]): void {
@@ -34,11 +36,27 @@ function walk(dir: string, out: string[]): void {
   }
 }
 
+export interface DecodedSessionLog {
+  rows: SessionLogRow[];
+  /** Number of zstd frames in the file, or `1` for a plain jsonl log. */
+  frames: number;
+}
+
 export function decodeSessionLog(path: string): SessionLogRow[] {
+  return decodeSessionLogDetail(path).rows;
+}
+
+/** Decode a session log and report how many zstd frames were concatenated. */
+export function decodeSessionLogDetail(path: string): DecodedSessionLog {
   const buf = readFileSync(path);
-  const text = path.endsWith(".zstd")
-    ? decompressConcatenatedZstd(buf)
-    : buf.toString("utf8");
+  if (!path.endsWith(".zstd")) {
+    return { rows: parseRows(buf.toString("utf8")), frames: 1 };
+  }
+  const { text, frames } = decompressConcatenatedZstd(buf);
+  return { rows: parseRows(text), frames };
+}
+
+function parseRows(text: string): SessionLogRow[] {
   return text
     .split("\n")
     .filter((l) => l.trim())
@@ -52,17 +70,23 @@ const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
  * only the first frame and accepts a short buffer, so split frames by the
  * zstd frame header and then decompress each one.
  */
-function decompressConcatenatedZstd(buf: Buffer): string {
+function decompressConcatenatedZstd(buf: Buffer): {
+  text: string;
+  frames: number;
+} {
   const parts: Buffer[] = [];
   let offset = 0;
+  let frames = 0;
   while (offset < buf.length) {
     const length = zstdFrameLength(buf, offset);
     if (length < 0)
       throw new Error(`invalid zstd frame at offset ${offset} in session log`);
     parts.push(zstdDecompressSync(buf.subarray(offset, offset + length)));
     offset += length;
+    frames += 1;
   }
-  return Buffer.concat(parts).toString("utf8");
+  if (frames < 1) throw new Error("session log contained no zstd frames");
+  return { text: Buffer.concat(parts).toString("utf8"), frames };
 }
 
 /** Byte length of the zstd frame that starts at `offset`, or `-1`. */
@@ -129,9 +153,9 @@ export function findSessionLogs(
   return files
     .filter((p) => !sessionId || p.includes(sessionId))
     .map((path) => {
-      const rows = decodeSessionLog(path);
+      const { rows, frames } = decodeSessionLogDetail(path);
       const header = rows[0] as (SessionLogRow & { id?: string }) | undefined;
-      return { path, sessionId: header?.id ?? path, rows };
+      return { path, sessionId: header?.id ?? path, rows, frames };
     });
 }
 
