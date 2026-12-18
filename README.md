@@ -2,7 +2,7 @@
 
 Plugin bundles for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`) running the `acp` profile.
 
-**Status:** `dsh-openrouter-cost` is still a placeholder. `dsh-ask-operator` extends the MCP timeout for `ask_operator`.
+**Status:** `dsh-openrouter-cost` records OpenRouter `usage.cost` in session logs. `dsh-ask-operator` extends the MCP timeout for `ask_operator`.
 
 ## Bundles
 
@@ -10,10 +10,11 @@ Plugin bundles for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-ha
 
 Records OpenRouter's exact `usage.cost` in dsh session logs (`session.v4.jsonl.zstd`), so an orchestrator that reads those logs can report the real provider cost instead of a rate-based estimate.
 
-- Wraps `fetch` to observe OpenRouter responses and capture the chunk `id` and the final `usage` object.
-- Records `usage.cost` whenever `is_byok !== true` (including when `is_byok` is omitted). When `is_byok === true`, no cost is recorded.
-- Attaches the cost to the usage chunk in the `llm/stream` waterfall, before the agent loop writes the session row.
-- Never fails or delays a request; capture errors are ignored.
+- Wraps `fetch` to observe OpenRouter responses and capture the chunk `id` and the final `usage` object. The clone is read in the background, so streaming tokens are not held back.
+- Records `usage.cost` whenever `is_byok !== true` (including when `is_byok` is omitted) and `cost` is a finite number greater than or equal to zero. When `is_byok === true`, or the cost is missing or invalid, no cost is recorded.
+- Attaches the cost to the usage chunk in the `llm/stream` waterfall, before the agent loop writes the session row. If the capture is still parsing when the stream finishes, that capture is awaited up to a short timeout.
+- Hosts: `openrouter.ai` and its subdomains. Extra hosts can be added with plugin config `allowedHosts` or `extraHosts`, or with the `DSH_OPENROUTER_COST_ALLOWED_HOSTS` environment variable (comma-separated).
+- Never fails a request. Capture errors are logged once at debug level and then ignored.
 
 ### `dsh-ask-operator`
 
