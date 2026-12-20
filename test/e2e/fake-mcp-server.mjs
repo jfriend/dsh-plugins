@@ -24,6 +24,7 @@ export const ASK_OPERATOR_TOOL = {
  *   answer?: string,
  *   answeredBy?: string,
  *   mode?: "answer" | "timeout-envelope",
+ *   serverInfoName?: string,
  *   onCallStart?: () => void,
  * }} [options]
  * `timeout-envelope` returns Sortie's timeout body with `isError: false`.
@@ -33,6 +34,7 @@ export async function startFakeMcpServer(options = {}) {
   const answer = options.answer ?? "yes";
   const answeredBy = options.answeredBy ?? "fake-operator";
   const mode = options.mode ?? "answer";
+  const serverInfoName = options.serverInfoName ?? "sortie";
   /** @type {Array<Record<string, unknown>>} */
   const events = [];
   const record = (event) => events.push({ at: Date.now(), ...event });
@@ -62,7 +64,7 @@ export async function startFakeMcpServer(options = {}) {
       reply({
         protocolVersion: msg.params?.protocolVersion ?? "2025-11-25",
         capabilities: { tools: {} },
-        serverInfo: { name: "sortie-tools", version: "0.0.1" },
+        serverInfo: { name: serverInfoName, version: "0.0.1" },
       });
       return;
     }

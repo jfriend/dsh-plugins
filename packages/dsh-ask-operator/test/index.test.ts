@@ -1,4 +1,17 @@
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+} from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/client";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -6,8 +19,11 @@ import {
   askOperatorPrompt,
   Config,
   DEFAULT_TIMEOUT_MS,
+  findDshPackageRoot,
   inspectCallTool,
   name,
+  resetClientModuleCache,
+  resolveHostClientModule,
   type PluginContext,
 } from "../src/index.js";
 
@@ -39,10 +55,10 @@ afterEach(() => {
   if (baseline) Object.defineProperty(Client.prototype, "callTool", baseline);
 });
 
-function mount(
+async function mount(
   config?: Partial<Config>,
   options?: { inject?: boolean; systemPrompt?: boolean },
-): Mount {
+): Promise<Mount> {
   const logs: Log[] = [];
   const sections: Section[] = [];
   const local: Array<() => void> = [];
@@ -77,7 +93,7 @@ function mount(
       callback(ctx);
     };
   }
-  apply(ctx, Config(config ?? {}));
+  await apply(ctx, Config(config ?? {}));
   return {
     logs,
     sections,
@@ -113,7 +129,7 @@ describe("dsh-ask-operator", () => {
     const config = Config({});
     expect(config.timeoutMs).toBe(DEFAULT_TIMEOUT_MS);
     expect(config.toolName).toBe("ask_operator");
-    expect(config.servers).toEqual(["sortie-tools"]);
+    expect(config.servers).toEqual(["sortie", "sortie-tools"]);
     expect(config.maxTotalTimeoutMs).toBeUndefined();
     expect(config.resetTimeoutOnProgress).toBeUndefined();
 
@@ -127,6 +143,25 @@ describe("dsh-ask-operator", () => {
     expect(pkg.peerDependencies?.["@modelcontextprotocol/client"]).toBe(
       ">=2.2.0 <3.0.0",
     );
+    expect(
+      (
+        pkg as {
+          peerDependenciesMeta?: {
+            "@modelcontextprotocol/client"?: { optional?: boolean };
+          };
+          files?: string[];
+          dependencies?: Record<string, string>;
+        }
+      ).peerDependenciesMeta?.["@modelcontextprotocol/client"]?.optional,
+    ).toBe(true);
+    expect((pkg as { files?: string[] }).files?.includes("node_modules")).toBe(
+      false,
+    );
+    expect(
+      (pkg as { dependencies?: Record<string, string> }).dependencies?.[
+        "@modelcontextprotocol/client"
+      ],
+    ).toBeUndefined();
     const patch = readFileSync(
       new URL("../cordis.patch.yml", import.meta.url),
       "utf8",
@@ -135,7 +170,7 @@ describe("dsh-ask-operator", () => {
     expect(patch).not.toContain("tool-ask-user");
   });
 
-  it("extends ask_operator only and keeps every other tool's options", () => {
+  it("extends ask_operator only and keeps every other tool's options", async () => {
     const calls: Array<{ params: unknown; options: unknown }> = [];
     const original = function (
       this: unknown,
@@ -146,7 +181,7 @@ describe("dsh-ask-operator", () => {
       return "done";
     };
     installOriginal(original);
-    const mounted = mount();
+    const mounted = await mount();
     const signal = new AbortController().signal;
     const other = { timeout: 60_000, signal, toolDefinition: { name: "read" } };
     const client = { getServerVersion: () => ({ name: "sortie-tools" }) };
@@ -184,13 +219,13 @@ describe("dsh-ask-operator", () => {
     expect(Client.prototype.callTool).toBe(original);
   });
 
-  it("uses a custom timeout and keeps a caller timeout that is already longer", () => {
+  it("uses a custom timeout and keeps a caller timeout that is already longer", async () => {
     const calls: Array<{ timeout?: number; maxTotalTimeout?: number }> = [];
     installOriginal((_params, options) => {
       calls.push(options as { timeout?: number; maxTotalTimeout?: number });
       return undefined;
     });
-    const mounted = mount({
+    const mounted = await mount({
       timeoutMs: 5_000,
       maxTotalTimeoutMs: 9_000,
     });
@@ -210,12 +245,12 @@ describe("dsh-ask-operator", () => {
     mounted.dispose();
   });
 
-  it("sets maxTotalTimeout at least as high as timeout so a short ceiling cannot win", () => {
+  it("sets maxTotalTimeout at least as high as timeout so a short ceiling cannot win", async () => {
     const calls: Array<{ timeout?: number; maxTotalTimeout?: number }> = [];
     installOriginal((_params, options) => {
       calls.push(options as { timeout?: number; maxTotalTimeout?: number });
     });
-    const mounted = mount();
+    const mounted = await mount();
     Client.prototype.callTool.call(
       { getServerVersion: () => ({ name: "sortie-tools" }) },
       { name: "ask_operator" },
@@ -226,12 +261,12 @@ describe("dsh-ask-operator", () => {
     mounted.dispose();
   });
 
-  it("writes resetTimeoutOnProgress only when config sets it", () => {
+  it("writes resetTimeoutOnProgress only when config sets it", async () => {
     const calls: object[] = [];
     installOriginal((_params, options) => {
       calls.push(options as object);
     });
-    const forced = mount({ resetTimeoutOnProgress: true });
+    const forced = await mount({ resetTimeoutOnProgress: true });
     Client.prototype.callTool.call(
       { getServerVersion: () => ({ name: "sortie-tools" }) },
       { name: "ask_operator" },
@@ -240,7 +275,7 @@ describe("dsh-ask-operator", () => {
     expect(calls[0]).toMatchObject({ resetTimeoutOnProgress: true });
     forced.dispose();
 
-    const preserved = mount();
+    const preserved = await mount();
     const caller = { timeout: 1, resetTimeoutOnProgress: true };
     Client.prototype.callTool.call(
       { getServerVersion: () => ({ name: "sortie-tools" }) },
@@ -261,12 +296,12 @@ describe("dsh-ask-operator", () => {
     preserved.dispose();
   });
 
-  it("respects the server allowlist and warns once", () => {
+  it("respects the server allowlist and warns once", async () => {
     const calls: unknown[] = [];
     installOriginal((_params, options) => {
       calls.push(options);
     });
-    const mounted = mount();
+    const mounted = await mount();
     const blocked = { timeout: 60_000 };
     const client = { getServerVersion: () => ({ name: "other-server" }) };
     Client.prototype.callTool.call(client, { name: "ask_operator" }, blocked);
@@ -288,15 +323,24 @@ describe("dsh-ask-operator", () => {
     );
     expect(calls[2]).not.toBe(allowed);
     expect((calls[2] as { timeout: number }).timeout).toBe(DEFAULT_TIMEOUT_MS);
+
+    const sortie = { timeout: 60_000 };
+    Client.prototype.callTool.call(
+      { getServerVersion: () => ({ name: "sortie" }) },
+      { name: "ask_operator" },
+      sortie,
+    );
+    expect(calls[3]).not.toBe(sortie);
+    expect((calls[3] as { timeout: number }).timeout).toBe(DEFAULT_TIMEOUT_MS);
     mounted.dispose();
   });
 
-  it("allows every server when the allowlist is empty and still extends an unnamed client", () => {
+  it("allows every server when the allowlist is empty and still extends an unnamed client", async () => {
     const calls: Array<{ timeout?: number }> = [];
     installOriginal((_params, options) => {
       calls.push(options as { timeout?: number });
     });
-    const open = mount({ servers: [] });
+    const open = await mount({ servers: [] });
     Client.prototype.callTool.call(
       { getServerVersion: () => ({ name: "other-server" }) },
       { name: "ask_operator" },
@@ -305,7 +349,7 @@ describe("dsh-ask-operator", () => {
     expect(calls[0]?.timeout).toBe(DEFAULT_TIMEOUT_MS);
     open.dispose();
 
-    const unnamed = mount();
+    const unnamed = await mount();
     Client.prototype.callTool.call(
       {},
       { name: "ask_operator" },
@@ -315,7 +359,7 @@ describe("dsh-ask-operator", () => {
     unnamed.dispose();
   });
 
-  it("follows a custom tool name and leaves ask_operator untouched", () => {
+  it("follows a custom tool name and leaves ask_operator untouched", async () => {
     const calls: Array<{ name?: string; options: unknown }> = [];
     installOriginal((params, options) => {
       calls.push({
@@ -323,7 +367,7 @@ describe("dsh-ask-operator", () => {
         options,
       });
     });
-    const mounted = mount({ toolName: "ask_human", timeoutMs: 4_000 });
+    const mounted = await mount({ toolName: "ask_human", timeoutMs: 4_000 });
     const client = { getServerVersion: () => ({ name: "sortie-tools" }) };
     const ask = { timeout: 60_000 };
     Client.prototype.callTool.call(client, { name: "ask_operator" }, ask);
@@ -336,7 +380,7 @@ describe("dsh-ask-operator", () => {
     mounted.dispose();
   });
 
-  it("installs one wrapper for many activations and restores it on the last dispose", () => {
+  it("installs one wrapper for many activations and restores it on the last dispose", async () => {
     const calls: number[] = [];
     const original = function (
       _params: unknown,
@@ -346,10 +390,10 @@ describe("dsh-ask-operator", () => {
       return "ok";
     };
     installOriginal(original);
-    const low = mount({ timeoutMs: 5_000 });
+    const low = await mount({ timeoutMs: 5_000 });
     const wrapped = Client.prototype.callTool;
-    const high = mount();
-    const again = mount();
+    const high = await mount();
+    const again = await mount();
     expect(Client.prototype.callTool).toBe(wrapped);
     const client = { getServerVersion: () => ({ name: "sortie-tools" }) };
     Client.prototype.callTool.call(
@@ -376,7 +420,7 @@ describe("dsh-ask-operator", () => {
     );
     expect(calls).toEqual([DEFAULT_TIMEOUT_MS, 5_000, 60_000]);
 
-    const reinstalled = mount({ timeoutMs: 7_000 });
+    const reinstalled = await mount({ timeoutMs: 7_000 });
     expect(Client.prototype.callTool).not.toBe(original);
     Client.prototype.callTool.call(
       client,
@@ -388,9 +432,9 @@ describe("dsh-ask-operator", () => {
     expect(Client.prototype.callTool).toBe(original);
   });
 
-  it("logs a successful self-check against the real client prototype", () => {
+  it("logs a successful self-check against the real client prototype", async () => {
     expect(inspectCallTool(Client.prototype)).toEqual({ ok: true });
-    const mounted = mount();
+    const mounted = await mount();
     const ok = mounted.logs.find((entry) => entry.detail?.status === "ok");
     expect(ok?.level).toBe("info");
     expect(ok?.message).toContain("wrapped Client.prototype.callTool");
@@ -400,9 +444,9 @@ describe("dsh-ask-operator", () => {
     expect(Client.prototype.callTool).toBe(baseline?.value);
   });
 
-  it("warns and leaves callTool unchanged when the prototype method is missing or not writable", () => {
+  it("warns and leaves callTool unchanged when the prototype method is missing or not writable", async () => {
     delete (Client.prototype as { callTool?: unknown }).callTool;
-    const missing = mount();
+    const missing = await mount();
     expect(Client.prototype.callTool).toBeUndefined();
     expect(
       missing.logs.some(
@@ -412,9 +456,9 @@ describe("dsh-ask-operator", () => {
     expect(
       missing.logs.some((entry) => entry.message.includes("missing")),
     ).toBe(true);
-    expect(() =>
+    await expect(
       apply({ effect: () => () => undefined, logger: {} }, Config({})),
-    ).not.toThrow();
+    ).resolves.toBeUndefined();
     missing.dispose();
 
     const fn = function callTool() {
@@ -425,8 +469,8 @@ describe("dsh-ask-operator", () => {
       writable: false,
       configurable: true,
     });
-    expect(() => mount()).not.toThrow();
-    const locked = mount();
+    await expect(mount()).resolves.toBeDefined();
+    const locked = await mount();
     expect(Client.prototype.callTool).toBe(fn);
     expect(
       locked.logs.some(
@@ -454,13 +498,13 @@ describe("dsh-ask-operator", () => {
     });
   });
 
-  it("refuses to wrap when the context cannot dispose the install", () => {
+  it("refuses to wrap when the context cannot dispose the install", async () => {
     const original = function originalCall() {
       return "original";
     };
     installOriginal(original);
     const logs: Log[] = [];
-    expect(() =>
+    await expect(
       apply(
         {
           logger: {
@@ -473,20 +517,21 @@ describe("dsh-ask-operator", () => {
         },
         Config({}),
       ),
-    ).not.toThrow();
+    ).resolves.toBeUndefined();
     expect(Client.prototype.callTool).toBe(original);
     expect(logs.some((entry) => entry.message.includes("effect()"))).toBe(true);
   });
 
-  it("registers the operator prompt and warns when the prompt service is missing", () => {
+  it("registers the operator prompt and warns when the prompt service is missing", async () => {
     installOriginal(() => undefined);
-    const mounted = mount();
+    const mounted = await mount();
     const section = mounted.sections[0];
     expect(section?.name).toBe("ask-operator");
     expect(section?.order).toBe(3100);
     expect(section?.interpolate).toBe(false);
     expect(section?.retirement).toContain("no longer apply");
     const text = section?.text ?? "";
+    expect(text).toContain("`mcp__sortie__ask_operator`");
     expect(text).toContain("`mcp__sortie-tools__ask_operator`");
     expect(text).toContain("If ");
     expect(text).toContain("is available");
@@ -501,7 +546,7 @@ describe("dsh-ask-operator", () => {
     expect(text).toBe(askOperatorPrompt(Config({})));
     mounted.dispose();
 
-    const custom = mount({ toolName: "ask_human", servers: ["ops"] });
+    const custom = await mount({ toolName: "ask_human", servers: ["ops"] });
     expect(custom.sections[0]?.text).toContain("`mcp__ops__ask_human`");
     custom.dispose();
 
@@ -509,7 +554,7 @@ describe("dsh-ask-operator", () => {
     installOriginal((_params, options) => {
       calls.push((options as { timeout?: number }).timeout ?? 0);
     });
-    const blind = mount({}, { systemPrompt: false });
+    const blind = await mount({}, { systemPrompt: false });
     expect(blind.sections).toHaveLength(0);
     expect(
       blind.logs.some(
@@ -524,5 +569,101 @@ describe("dsh-ask-operator", () => {
     );
     expect(calls[0]).toBe(DEFAULT_TIMEOUT_MS);
     blind.dispose();
+  });
+
+  it("extends ask_operator when serverInfo.name is sortie under the default allowlist", async () => {
+    const calls: Array<{ timeout?: number }> = [];
+    installOriginal((_params, options) => {
+      calls.push(options as { timeout?: number });
+    });
+    const mounted = await mount();
+    Client.prototype.callTool.call(
+      { getServerVersion: () => ({ name: "sortie" }) },
+      { name: "ask_operator" },
+      { timeout: 60_000 },
+    );
+    expect(calls[0]?.timeout).toBe(DEFAULT_TIMEOUT_MS);
+    mounted.dispose();
+  });
+
+  it("resolves dsh's @modelcontextprotocol/client even when the plugin directory has its own copy", async () => {
+    const dshBin = spawnSync("sh", ["-c", "command -v dsh"], {
+      encoding: "utf8",
+    }).stdout.trim();
+    expect(dshBin.length).toBeGreaterThan(0);
+    const dshRoot = findDshPackageRoot(realpathSync(dshBin), process.execPath);
+    expect(dshRoot).toBeTruthy();
+
+    const pluginDir = mkdtempSync(join(tmpdir(), "ask-operator-plugin-"));
+    const localClient = join(
+      pluginDir,
+      "node_modules",
+      "@modelcontextprotocol",
+      "client",
+    );
+    mkdirSync(dirname(localClient), { recursive: true });
+    const workspaceClient = realpathSync(
+      fileURLToPath(
+        new URL(
+          "../node_modules/@modelcontextprotocol/client",
+          import.meta.url,
+        ),
+      ),
+    );
+    cpSync(workspaceClient, localClient, { recursive: true });
+
+    const previousArgv = process.argv[1];
+    process.argv[1] = realpathSync(dshBin);
+    resetClientModuleCache();
+    try {
+      const resolved = resolveHostClientModule();
+      expect(
+        resolved.source === "dsh-mcp-client" || resolved.source === "dsh",
+      ).toBe(true);
+      expect(resolved.moduleUrl).toContain("@modelcontextprotocol/client");
+      expect(resolved.moduleUrl).not.toContain(pluginDir);
+      expect(resolved.insideDshTree).toBe(true);
+      expect(resolved.dshRoot).toBe(dshRoot);
+
+      const hostRequire = createRequire(join(dshRoot!, "package.json"));
+      const hostPkg = hostRequire.resolve(
+        "@deepseek-ai/dsh-mcp-client/package.json",
+      );
+      const hostClient = (await import(
+        resolveHostClientModule().moduleUrl
+      )) as { Client: typeof Client };
+      expect(hostClient.Client).not.toBe(Client);
+      expect(hostPkg).toContain("dsh-mcp-client");
+      expect(existsSync(join(localClient, "package.json"))).toBe(true);
+
+      const hostBaseline = Object.getOwnPropertyDescriptor(
+        hostClient.Client.prototype,
+        "callTool",
+      );
+      const localBaseline = Object.getOwnPropertyDescriptor(
+        Client.prototype,
+        "callTool",
+      );
+      const mounted = await mount();
+      expect(hostClient.Client.prototype.callTool).not.toBe(
+        hostBaseline?.value,
+      );
+      expect(Client.prototype.callTool).toBe(localBaseline?.value);
+      const ok = mounted.logs.find((entry) => entry.detail?.status === "ok");
+      expect(ok?.detail?.moduleUrl).toBe(resolved.moduleUrl);
+      expect(ok?.message).toContain(resolved.moduleUrl);
+      mounted.dispose();
+      if (hostBaseline) {
+        Object.defineProperty(
+          hostClient.Client.prototype,
+          "callTool",
+          hostBaseline,
+        );
+      }
+    } finally {
+      process.argv[1] = previousArgv;
+      resetClientModuleCache();
+      rmSync(pluginDir, { recursive: true, force: true });
+    }
   });
 });
