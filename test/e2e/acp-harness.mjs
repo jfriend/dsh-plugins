@@ -187,6 +187,7 @@ export function runAcpPrompt({
  *   mode?: "answer" | "timeout-envelope",
  *   answer?: string,
  *   answeredBy?: string,
+ *   serverInfoName?: string,
  *   cancelOnCall?: boolean,
  *   timeoutMs?: number,
  *   settleMs?: number,
@@ -203,6 +204,7 @@ export async function runScenario(options = {}) {
     mode: options.mode,
     answer: options.answer,
     answeredBy: options.answeredBy,
+    serverInfoName: options.serverInfoName ?? "sortie",
     onCallStart: () => markCallStarted(),
   });
   try {

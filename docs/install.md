@@ -26,6 +26,8 @@ pnpm build
 
 To install from a git tag instead of a local checkout, check out that tag, run the same two commands, and pass each package directory in the next step. A packed tarball of a package (its `files` list is `dist` and `cordis.patch.yml`) can be passed to `dsh plugin add` in place of the directory.
 
+`dsh-ask-operator` treats `@modelcontextprotocol/client` as an optional peer. The published files do not include that package, and a production install should not place a second copy under the plugin directory. At startup the plugin resolves the ESM entry from the running `dsh` install (`dsh-mcp-client` first, then the `dsh` package) and imports that URL, so a leftover development copy next to the plugin cannot split `Client.prototype`. The startup log includes the resolved `moduleUrl`. If that URL is outside the dsh module tree, the plugin logs `dsh-ask-operator: ERROR:` and the wrap may miss dsh's client.
+
 ## 3. Add each bundle to the `acp` profile
 
 ```sh
@@ -76,13 +78,13 @@ Only `POST`/`GET` URLs whose path contains `/chat/completions` or `/responses` a
 
 There is no timeout environment variable. Set `timeoutMs` in plugin config.
 
-| Option                   | Default                | Meaning                                                                                                                                                                                                            |
-| ------------------------ | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `timeoutMs`              | `1860000` (31 minutes) | Floor for `timeout` and `maxTotalTimeout` on the target tool. Minimum `1`. A caller-supplied longer timeout is kept.                                                                                               |
-| `toolName`               | `ask_operator`         | MCP tool that waits longer. Pattern: 1–64 characters, `[A-Za-z0-9_-]`.                                                                                                                                             |
-| `servers`                | `["sortie-tools"]`     | `serverInfo.name` values that receive the longer wait. An empty list allows every server. When the client reports no server name, the tool name is the only filter. Each name is 1–32 characters, `[A-Za-z0-9_-]`. |
-| `maxTotalTimeoutMs`      | unset                  | Optional floor for `maxTotalTimeout`. The effective ceiling is at least the per-call `timeout`.                                                                                                                    |
-| `resetTimeoutOnProgress` | unset                  | When set, forwarded as `resetTimeoutOnProgress`. When omitted, the caller's value is left as it was.                                                                                                               |
+| Option                   | Default                      | Meaning                                                                                                                                                                                                            |
+| ------------------------ | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `timeoutMs`              | `1860000` (31 minutes)       | Floor for `timeout` and `maxTotalTimeout` on the target tool. Minimum `1`. A caller-supplied longer timeout is kept.                                                                                               |
+| `toolName`               | `ask_operator`               | MCP tool that waits longer. Pattern: 1–64 characters, `[A-Za-z0-9_-]`.                                                                                                                                             |
+| `servers`                | `["sortie", "sortie-tools"]` | `serverInfo.name` values that receive the longer wait. An empty list allows every server. When the client reports no server name, the tool name is the only filter. Each name is 1–32 characters, `[A-Za-z0-9_-]`. |
+| `maxTotalTimeoutMs`      | unset                        | Optional floor for `maxTotalTimeout`. The effective ceiling is at least the per-call `timeout`.                                                                                                                    |
+| `resetTimeoutOnProgress` | unset                        | When set, forwarded as `resetTimeoutOnProgress`. When omitted, the caller's value is left as it was.                                                                                                               |
 
 ```yaml
 - id: ask-operator
@@ -90,10 +92,11 @@ There is no timeout environment variable. Set `timeoutMs` in plugin config.
     timeoutMs: 1860000
     toolName: ask_operator
     servers:
+      - sortie
       - sortie-tools
 ```
 
-Every other MCP tool keeps the `timeout` dsh passed (60 seconds). The prompt section names `mcp__sortie-tools__ask_operator` when `toolName` and `servers` are at their defaults (`mcp__<server>__<toolName>` for each configured server).
+Every other MCP tool keeps the `timeout` dsh passed (60 seconds). The prompt section names `mcp__sortie__ask_operator` and `mcp__sortie-tools__ask_operator` when `toolName` and `servers` are at their defaults (`mcp__<server>__<toolName>` for each configured server).
 
 ## Launch
 

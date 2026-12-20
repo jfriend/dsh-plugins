@@ -2,21 +2,21 @@
 
 Plugin bundles for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`) running the `acp` profile. Both bundles are pure Cordis plugins: they register through `cordis.patch.yml` and do not modify the installed `dsh` package.
 
-| Bundle                | Package                        | What it does                                                                                                              |
-| --------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
-| `dsh-openrouter-cost` | `packages/dsh-openrouter-cost` | Copies OpenRouter `usage.cost` onto the session-log usage row when the cost rule matches.                                 |
-| `dsh-ask-operator`    | `packages/dsh-ask-operator`    | Raises the MCP client timeout for `ask_operator` only, and injects prompt guidance for `mcp__sortie-tools__ask_operator`. |
+| Bundle                | Package                        | What it does                                                                                                                                              |
+| --------------------- | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dsh-openrouter-cost` | `packages/dsh-openrouter-cost` | Copies OpenRouter `usage.cost` onto the session-log usage row when the cost rule matches.                                                                 |
+| `dsh-ask-operator`    | `packages/dsh-ask-operator`    | Raises the MCP client timeout for `ask_operator` only, and injects prompt guidance for `mcp__sortie__ask_operator` and `mcp__sortie-tools__ask_operator`. |
 
 Install steps, profile config, and environment variables: [docs/install.md](docs/install.md). Tested versions and the upgrade checklist: [docs/compatibility.md](docs/compatibility.md).
 
 ## Compatibility
 
-| Component                      | Tested version                                                                                                      |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------- |
-| `@deepseek-ai/dsh`             | `0.3.0-rc.4` (pin this exact release)                                                                               |
-| Node.js                        | 22 (root `engines.node` is `>=22`; CI uses Node 22). The dsh pin's own `engines.node` is `^24.22.3 \|\| >=26.13.1`. |
-| `@modelcontextprotocol/client` | `2.2.0` (peer of `dsh-ask-operator`: `>=2.2.0 <3.0.0`; the wrapped copy is the one resolved next to dsh)            |
-| pnpm                           | `10.34.6`                                                                                                           |
+| Component                      | Tested version                                                                                                             |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
+| `@deepseek-ai/dsh`             | `0.3.0-rc.4` (pin this exact release)                                                                                      |
+| Node.js                        | 22 (root `engines.node` is `>=22`; CI uses Node 22). The dsh pin's own `engines.node` is `^24.22.3 \|\| >=26.13.1`.        |
+| `@modelcontextprotocol/client` | `2.2.0` (optional peer of `dsh-ask-operator`: `>=2.2.0 <3.0.0`; the wrapped copy is the one resolved from the dsh install) |
+| pnpm                           | `10.34.6`                                                                                                                  |
 
 `dsh-ask-operator` runs a startup self-check on `Client.prototype.callTool`. If a future dsh build moves that method, makes it non-writable, or loads a different `@modelcontextprotocol/client` instance, the plugin logs `dsh-ask-operator: ERROR: ... keeps the default MCP timeout` and leaves the prototype unchanged. `dsh-openrouter-cost` has no equivalent probe: if `globalThis.fetch` is no longer the function pi-ai uses, costs are simply not recorded. After any dsh upgrade, re-check the log format (`session.v4`), the `llm/stream` usage/finish layout, fetch plumbing, and MCP client resolution. The full list is in [docs/compatibility.md](docs/compatibility.md).
 
@@ -40,7 +40,7 @@ dsh plugin --profile acp list
 dsh --profile acp --dump-config
 ```
 
-`list` should show both directories. `dump-config` should list the `openrouter-cost` and `ask-operator` rows. A packed tarball or a checkout of a git tag (built the same way) can replace the local path.
+`list` should show both directories. `dump-config` should list the `openrouter-cost` and `ask-operator` rows. A packed tarball or a checkout of a git tag (built the same way) can replace the local path. Install the built package directory or tarball; do not add a separate `@modelcontextprotocol/client` next to `dsh-ask-operator`. The plugin resolves the copy that ships with dsh.
 
 Keep the existing launcher and telemetry setting:
 
@@ -66,13 +66,13 @@ Options are keys under each plugin id in `$DSH_HOME/profiles/acp/cordis.patch.ym
 
 `dsh-ask-operator` (no environment variable overrides the timeout):
 
-| Option                   | Default                                              |
-| ------------------------ | ---------------------------------------------------- |
-| `timeoutMs`              | `1860000`                                            |
-| `toolName`               | `ask_operator`                                       |
-| `servers`                | `["sortie-tools"]` (empty array: every server)       |
-| `maxTotalTimeoutMs`      | unset (floor becomes the effective per-call timeout) |
-| `resetTimeoutOnProgress` | unset (caller's value is kept)                       |
+| Option                   | Default                                                  |
+| ------------------------ | -------------------------------------------------------- |
+| `timeoutMs`              | `1860000`                                                |
+| `toolName`               | `ask_operator`                                           |
+| `servers`                | `["sortie", "sortie-tools"]` (empty array: every server) |
+| `maxTotalTimeoutMs`      | unset (floor becomes the effective per-call timeout)     |
+| `resetTimeoutOnProgress` | unset (caller's value is kept)                           |
 
 ```yaml
 - id: openrouter-cost
@@ -83,6 +83,7 @@ Options are keys under each plugin id in `$DSH_HOME/profiles/acp/cordis.patch.ym
   config:
     timeoutMs: 1860000
     servers:
+      - sortie
       - sortie-tools
 ```
 
@@ -109,7 +110,9 @@ The default wait is `1,860,000` ms (31 minutes): Sortie's default operator wait 
 
 Only calls whose tool name is `ask_operator` (or your `toolName`) and whose `serverInfo.name` is in `servers` use the longer wait. Every other MCP tool keeps the options dsh passed, including the 60 second timeout. If the client reports no server name, the tool name is the only filter. A call whose server name is outside the allowlist is logged once and keeps its existing timeout.
 
-On startup the plugin registers a system-prompt section (name `ask-operator`, alongside the MCP server sections). With the defaults, that text tells the model to call `mcp__sortie-tools__ask_operator` with `{ question, choices?, context? }` when a human decision is needed, to treat the tool text as a JSON envelope (`success: true` with `data.answer`, or `success: false` with `error.kind` of `"timeout"`, `"cancelled"`, or `"invalid_input"`), and to stop cleanly on `"timeout"` instead of retrying. The public tool name follows `mcp__<server>__<toolName>`. The plugin does not mount `tool-ask-user`.
+On startup the plugin registers a system-prompt section (name `ask-operator`, alongside the MCP server sections). With the defaults, that text tells the model to call `mcp__sortie__ask_operator` or `mcp__sortie-tools__ask_operator` with `{ question, choices?, context? }` when a human decision is needed, to treat the tool text as a JSON envelope (`success: true` with `data.answer`, or `success: false` with `error.kind` of `"timeout"`, `"cancelled"`, or `"invalid_input"`), and to stop cleanly on `"timeout"` instead of retrying. The public tool name follows `mcp__<server>__<toolName>`. The plugin does not mount `tool-ask-user`.
+
+`dsh-ask-operator` loads `@modelcontextprotocol/client` from the running dsh install, not from a copy that happens to sit in the plugin directory. The startup log includes the resolved module URL.
 
 ## Development and testing
 

@@ -6,8 +6,15 @@
  * restores the original method when the last fiber disposes.
  */
 
-import { Client } from "@modelcontextprotocol/client";
 import Schema from "@deepseek-ai/schemastery";
+import { loadClientModule, type LoadedClientModule } from "./client-module.js";
+
+export {
+  findDshPackageRoot,
+  loadClientModule,
+  resetClientModuleCache,
+  resolveHostClientModule,
+} from "./client-module.js";
 
 /** Plugin name registered with the dsh Cordis loader. */
 export const name = "dsh-ask-operator";
@@ -67,7 +74,7 @@ export const Config: Schema<Partial<Config>, Config> = Schema.object({
     .default("ask_operator")
     .description("MCP tool name that receives the longer timeout."),
   servers: Schema.array(Schema.string().pattern(/^[A-Za-z0-9_-]{1,32}$/))
-    .default(["sortie-tools"])
+    .default(["sortie", "sortie-tools"])
     .description(
       "MCP serverInfo names allowed to use the longer timeout. An empty list allows every server.",
     ),
@@ -151,14 +158,6 @@ function finite(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value)
     ? value
     : undefined;
-}
-
-function clientModuleUrl(): string | undefined {
-  try {
-    return import.meta.resolve("@modelcontextprotocol/client");
-  } catch {
-    return undefined;
-  }
 }
 
 function report(
@@ -461,13 +460,72 @@ function registerPrompt(ctx: PluginContext, config: RegistrationConfig): void {
   attach(ctx);
 }
 
+function warnIfOutsideDshTree(
+  ctx: PluginContext,
+  loaded: LoadedClientModule,
+): void {
+  if (!loaded.dshRoot || loaded.insideDshTree) return;
+  report(
+    ctx,
+    "warn",
+    `dsh-ask-operator: ERROR: resolved ${loaded.moduleUrl} is outside the dsh module tree at ${loaded.dshRoot}`,
+    {
+      event: "ask-operator.timeout-wrapper",
+      status: "error",
+      reason: "client module is outside the dsh module tree",
+      moduleUrl: loaded.moduleUrl,
+    },
+  );
+}
+
 /**
  * Extend the MCP timeout for the configured tool and register its prompt.
  * A failed self-check is logged and leaves `callTool` unchanged.
+ *
+ * Cordis waits for an `async` `apply` before the fiber becomes active, so the
+ * host `Client` is loaded and wrapped before ACP sessions mount MCP servers.
  */
-export function apply(ctx: PluginContext, config: Config): void {
+export async function apply(ctx: PluginContext, config: Config): Promise<void> {
   const resolved = resolveConfig(config);
-  const proto = Client.prototype;
+  let loaded: LoadedClientModule;
+  try {
+    loaded = await loadClientModule();
+  } catch (error) {
+    report(
+      ctx,
+      "warn",
+      "dsh-ask-operator: ERROR: @modelcontextprotocol/client could not be loaded, so ask_operator keeps the default MCP timeout",
+      {
+        event: "ask-operator.timeout-wrapper",
+        status: "error",
+        reason:
+          error instanceof Error ? error.message : "client module load failed",
+        toolName: resolved.toolName,
+        timeoutMs: resolved.timeoutMs,
+      },
+    );
+    try {
+      registerPrompt(ctx, resolved);
+    } catch (promptError) {
+      report(
+        ctx,
+        "warn",
+        "dsh-ask-operator: ERROR: the operator prompt section was not registered",
+        {
+          event: "ask-operator.prompt",
+          status: "error",
+          reason:
+            promptError instanceof Error
+              ? promptError.message
+              : "prompt registration failed",
+        },
+      );
+    }
+    return;
+  }
+  warnIfOutsideDshTree(ctx, loaded);
+  const proto = loaded.Client.prototype;
+  const moduleUrl = loaded.moduleUrl;
   if (typeof ctx.effect !== "function") {
     report(
       ctx,
@@ -479,7 +537,7 @@ export function apply(ctx: PluginContext, config: Config): void {
         reason: "context has no effect() disposer",
         toolName: resolved.toolName,
         timeoutMs: resolved.timeoutMs,
-        moduleUrl: clientModuleUrl(),
+        moduleUrl,
       },
     );
   } else {
@@ -503,7 +561,7 @@ export function apply(ctx: PluginContext, config: Config): void {
           toolName: resolved.toolName,
           timeoutMs: resolved.timeoutMs,
           servers: resolved.servers,
-          moduleUrl: clientModuleUrl(),
+          moduleUrl,
         },
       );
     } else {
@@ -527,7 +585,7 @@ export function apply(ctx: PluginContext, config: Config): void {
             status: "error",
             reason: error instanceof Error ? error.message : "effect() failed",
             toolName: resolved.toolName,
-            moduleUrl: clientModuleUrl(),
+            moduleUrl,
           },
         );
       }
@@ -535,14 +593,14 @@ export function apply(ctx: PluginContext, config: Config): void {
         report(
           ctx,
           "info",
-          `dsh-ask-operator: wrapped Client.prototype.callTool for ${resolved.toolName}`,
+          `dsh-ask-operator: wrapped Client.prototype.callTool for ${resolved.toolName} from ${moduleUrl}`,
           {
             event: "ask-operator.timeout-wrapper",
             status: "ok",
             toolName: resolved.toolName,
             timeoutMs: resolved.timeoutMs,
             servers: resolved.servers,
-            moduleUrl: clientModuleUrl(),
+            moduleUrl,
           },
         );
       }

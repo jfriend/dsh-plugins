@@ -30,6 +30,9 @@ importers:
       '@modelcontextprotocol/client':
         specifier: 2.2.0
         version: 2.2.0
+      '@types/node':
+        specifier: ^22.20.8
+        version: 22.20.8
 
   packages/dsh-openrouter-cost:
     dependencies:
